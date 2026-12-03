@@ -24,6 +24,16 @@ using HTTP, SentDM, Sockets, Test
     @test !verify(body, id, timestamp, "", secret)
     @test !verify(body, id, timestamp, signature, "")
 
+    # The skew check must not wrap: an unsigned clock with Sent's clock 10 s ahead, and a
+    # timestamp whose distance from now_unix overflows Int.
+    key = SentDM.base64decode(chopprefix(secret, "whsec_"))
+    signed_with_key(ts) =
+        "v1," * SentDM.base64encode(SentDM.hmac_sha256(key, [codeunits("$id.$ts."); body]))
+    @test verify(body, id, "1730000010", signed_with_key("1730000010"), secret;
+        now_unix = UInt64(1730000000))
+    ancient = string(1730000000 + typemin(Int))
+    @test !verify(body, id, ancient, signed_with_key(ancient), secret)
+
     @test SentDM.parse_webhook(body)["payload"]["opt_out"] === true
     @test body == Vector{UInt8}(text)
 end
