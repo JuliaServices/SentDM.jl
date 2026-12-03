@@ -216,7 +216,9 @@ function verify_webhook(body::Vector{UInt8}, id::AbstractString, timestamp::Abst
     (isempty(id) || isempty(timestamp) || isempty(signature) || isempty(secret)) && return false
     sent_at = tryparse(Int, timestamp)
     sent_at === nothing && return false
-    abs(now_unix - sent_at) <= max_skew || return false
+    # In Int128 the difference can't wrap when `now_unix` is unsigned, such as
+    # `div(time_ns(), 10^9)`, or the timestamp is near typemin(Int).
+    abs(Int128(now_unix) - sent_at) <= max_skew || return false
     key = try
         base64decode(chopprefix(secret, "whsec_"))
     catch
