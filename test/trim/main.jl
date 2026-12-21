@@ -46,7 +46,12 @@ function (@main)(args::Vector{String})::Cint
     signature = "v1,C2jACI3JTSHyzqA7rMd2uDoIaaDe61gi2ccKVOgyItc="
     verified = SentDM.verify_webhook(body, id, timestamp, signature, secret; now_unix = Int64(1730000000))
     event = SentDM.parse_webhook(body)["event"]
-    webhook = verified && event isa String && event == "contact.opt_out"
+    request = SentDM.HTTP.Request("POST", "/callback",
+        ["webhook-id" => id, "webhook-timestamp" => timestamp, "webhook-signature" => signature], body)
+    from_request = SentDM.verify_webhook(request, secret; now_unix = Int64(1730000000))
+    parsed_event = SentDM.parse_webhook(request)["event"]
+    webhook = verified && from_request && event isa String && event == "contact.opt_out" &&
+        parsed_event isa String && parsed_event == event
     println(Core.stdout, "webhook verified & parsed: ", webhook)
     return calls_failed && parsed && webhook ? 0 : 1
 end

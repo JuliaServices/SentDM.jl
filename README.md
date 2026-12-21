@@ -44,20 +44,15 @@ A successful send means Sent queued the text. It can still end `BLOCKED` or
 
 ## Verify a webhook
 
-Check the signature on the raw body before reading it. The secret is the `whsec_`
+Check the signature on the buffered, unmodified body of a version 2 webhook. The secret is the `whsec_`
 signing secret Sent shows when the webhook is created.
 
 ```julia
 using HTTP, SentDM
 
 function handle_sent_webhook(req::HTTP.Request)
-    body = Vector{UInt8}(req.body)
-    SentDM.verify_webhook(body,
-        HTTP.header(req, "webhook-id"),
-        HTTP.header(req, "webhook-timestamp"),
-        HTTP.header(req, "webhook-signature"),
-        ENV["SENT_WEBHOOK_SECRET"]) || return HTTP.Response(401)
-    event = SentDM.parse_webhook(body)        # Dict with "field", "event", "payload", ...
+    SentDM.verify_webhook(req, ENV["SENT_WEBHOOK_SECRET"]) || return HTTP.Response(401)
+    event = SentDM.parse_webhook(req)
     return HTTP.Response(200)
 end
 ```

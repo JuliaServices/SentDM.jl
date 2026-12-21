@@ -17,6 +17,20 @@ using Base64, HTTP, SentDM, Sockets, Test
     @test verify(body, id, timestamp, signature, secret; now_unix = 1730000000 + 300)
     @test !verify(body, id, timestamp, signature, secret; now_unix = 1730000000 + 301)
     @test !verify(body, id, timestamp, wrong, secret)
+    @test !verify(body, id, timestamp, signature, secret; now_unix = typemax(UInt128))
+    @test !verify(body, id, timestamp, signature, "whsec_")
+    @test verify(view(body, :), id, timestamp, signature, rstrip(secret, '='))
+    @test verify(body, id, timestamp, "v1,invalid $signature $wrong", secret)
+    @test !verify(body, id, timestamp, chop(signature), secret)
+    for n in 1:65
+        bytes = collect(UInt8(1):UInt8(n))
+        encoded = base64encode(bytes)
+        @test SentDM._base64_decode(encoded) == bytes
+        @test SentDM._base64_decode(rstrip(encoded, '=')) == bytes
+    end
+    for malformed in ("a", "=AAA", "AA=A", "AA===", "aa==", "é", "AAA!")
+        @test SentDM._base64_decode(malformed) === nothing
+    end
     @test verify(body, id, timestamp, "$wrong $signature", secret)
     @test !verify(Vector{UInt8}(replace(text, "true" => "True")), id, timestamp, signature, secret)
     @test !verify(body, "", timestamp, signature, secret)
@@ -40,6 +54,8 @@ using Base64, HTTP, SentDM, Sockets, Test
     @test SentDM.verify_webhook(req, secret; now_unix = 1730000000)
     @test SentDM.parse_webhook(req.body)["payload"]["opt_out"] === true
     @test SentDM.parse_webhook(req)["event"] == "contact.opt_out"
+    @test Vector{UInt8}(req.body) == body
+    @test !SentDM.verify_webhook(HTTP.Request("POST", "/"), secret; now_unix = 1730000000)
 
     @test SentDM.parse_webhook(body)["payload"]["opt_out"] === true
     @test body == Vector{UInt8}(text)
@@ -53,6 +69,7 @@ end
     @test SentDM.is_retryable(SentDM.ApiError(503, "", "unavailable", nothing))
     @test SentDM.is_retryable(SentDM.ApiError(409, "CONFLICT_001", "in flight", nothing))
     @test !SentDM.is_retryable(SentDM.ApiError(409, "CONFLICT_006", "already submitted", nothing))
+    @test !SentDM.is_retryable(SentDM.ApiError(600, "", "unknown", nothing))
     @test !SentDM.is_retryable(SentDM.ApiError(400, "VALIDATION_002", "bad phone", nothing))
     @test !SentDM.is_retryable(SentDM.ApiError(401, "", "unauthorized", nothing))
     @test_throws ArgumentError SentDM.with_sentdm(() -> nothing, "bad\r\nkey")
@@ -112,6 +129,7 @@ end
 
             seen[] = nothing
             @test_throws ArgumentError SentDM.send_message(; to, idempotency_key = "not valid", text = "Hi")
+            @test_throws ArgumentError SentDM.send_message(; to, idempotency_key = "invalid\n", text = "Hi")
             @test_throws ArgumentError SentDM.send_message(; to, idempotency_key = "k4",
                 text = "Hi", template_id = "7ba7b820-9dad-11d1-80b4-00c04fd430c8")
             @test_throws ArgumentError SentDM.send_message(; to, idempotency_key = "k5")
