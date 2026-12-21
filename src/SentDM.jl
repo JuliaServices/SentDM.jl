@@ -1,11 +1,11 @@
 module SentDM
 
-using Base64, HTTP, JSON, SHA
+using HTTP, JSON, SHA
 using Base.ScopedValues: ScopedValue, @with
 
 const API_BASE_URL = "https://api.sent.dm"
 const WEBHOOK_MAX_SKEW_SECONDS = 300
-const IDEMPOTENCY_KEY_PATTERN = r"^[A-Za-z0-9_-]{1,255}$"
+const IDEMPOTENCY_KEY_PATTERN = r"^[A-Za-z0-9_-]{1,255}\z"
 
 struct Client
     api_key::String
@@ -24,6 +24,18 @@ struct ApiError <: Exception
     code::String
     message::String
     request_id::Union{String,Nothing}
+end
+
+"""
+    is_retryable(e::ApiError) -> Bool
+
+Whether `e` is a transient Sent refusal that can succeed if retried with the
+same `idempotency_key`: HTTP 408, 425, 429, 5xx, or 409 `CONFLICT_001` (same
+idempotency key still in flight).
+"""
+function is_retryable(e::ApiError)::Bool
+    return e.status == 409 ? e.code == "CONFLICT_001" :
+           (500 <= e.status <= 599 || e.status == 408 || e.status == 425 || e.status == 429)
 end
 
 struct Recipient
@@ -57,9 +69,10 @@ end
 Run `f()` with a Sent client for `api_key`. Every call inside `f` uses it. Pass `base_url` to
 send the calls to another server, such as a local stub in tests.
 """
-function with_sentdm(f, api_key::String; base_url::String = API_BASE_URL)
+function with_sentdm(f::F, api_key::String; base_url::String = API_BASE_URL) where {F}
     isempty(strip(api_key)) && throw(ArgumentError("Sent API key is required"))
-    return @with CLIENT => Client(api_key, rstrip(base_url, '/')) f()
+    any(b -> b < 0x20 || b == 0x7f, codeunits(api_key)) && throw(ArgumentError("Sent API key contains invalid control characters"))
+    return @with CLIENT => Client(api_key, String(rstrip(base_url, '/'))) f()
 end
 
 function _client()
@@ -77,7 +90,7 @@ _array(value::Any)::Vector{Any} = value isa Vector{Any} ? value : Any[]
 _string(value::Any)::String = value isa String ? value : ""
 
 # String(::Vector{UInt8}) empties the vector it is given, so parse a copy.
-_parse(bytes::Vector{UInt8}) = JSON.parse(String(copy(bytes)), Dict{String,Any})
+_parse(bytes::AbstractVector{UInt8}) = JSON.parse(String(Vector{UInt8}(bytes)), Dict{String,Any})
 
 function _api_error(response)::ApiError
     envelope = try
@@ -178,6 +191,9 @@ update_contact(id::String; opt_out::Bool, idempotency_key::String) = _request(
 list_templates(; page::Int = 1, page_size::Int = 100) =
     _request("GET", "/v3/templates?page=$page&page_size=$page_size")
 
+"Return Sent's record of the template `id`."
+get_template(id::String) = _request("GET", "/v3/templates/" * HTTP.URIs.escapeuri(id))
+
 "Create a template from `body`, which is written as JSON, and return it."
 create_template(body) = _request("POST", "/v3/templates", JSON.json(body))
 
@@ -191,6 +207,45 @@ HTTP.jl sends a PUT again when its answer is lost. Without `idempotency_key`, a 
 update_template(id::String, body; idempotency_key::Union{String,Nothing} = nothing) =
     _request("PUT", "/v3/templates/" * HTTP.URIs.escapeuri(id), JSON.json(body), idempotency_key)
 
+"Return Sent's SMS channel configuration for `country` (e.g. `\"US\"`) and `channel_type` (e.g. `\"TEN_DLC\"`)."
+get_sms_channel(country::String, channel_type::String) =
+    _request("GET", string("/v3/channels/sms/", HTTP.URIs.escapeuri(country), "/", HTTP.URIs.escapeuri(channel_type)))
+
+# Use a concrete byte buffer for trimmed executables. Each character adds six
+# bits, leaving at most six unused bits after a byte is emitted.
+const _B64_DIGITS = let digits = fill(Int8(-1), 128)
+    for (i, c) in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+        digits[Int(c) + 1] = Int8(i - 1)
+    end
+    Tuple(digits)
+end
+
+function _base64_decode(s::AbstractString)::Union{Vector{UInt8},Nothing}
+    n = ncodeunits(s)
+    n == 0 && return nothing
+    padding = endswith(s, "==") ? 2 : Int(endswith(s, "="))
+    padding > 0 && n % 4 != 0 && return nothing
+    digits = n - padding
+    digits % 4 == 1 && return nothing
+    out = UInt8[]
+    sizehint!(out, digits - cld(digits, 4))
+    bits = 0
+    buffer = UInt16(0)
+    for i in 1:digits
+        c = codeunit(s, i)
+        digit = c < 128 ? _B64_DIGITS[Int(c) + 1] : Int8(-1)
+        digit < 0 && return nothing
+        buffer = (buffer << 6) | UInt16(digit)
+        bits += 6
+        if bits >= 8
+            bits -= 8
+            push!(out, UInt8(buffer >> bits))
+            buffer &= (UInt16(1) << bits) - UInt16(1)
+        end
+    end
+    return iszero(buffer) ? out : nothing
+end
+
 # The loop reads every byte, so the time taken does not show where a guess first differs.
 function _equal_bytes(a::AbstractVector{UInt8}, b::AbstractVector{UInt8})::Bool
     length(a) == length(b) || return false
@@ -203,34 +258,51 @@ end
 
 """
     verify_webhook(body, id, timestamp, signature, secret; now_unix, max_skew) -> Bool
+    verify_webhook(req::HTTP.Request, secret; now_unix, max_skew) -> Bool
 
-Check the Standard Webhooks signature that Sent sends in the `webhook-id`, `webhook-timestamp`,
+Check the Standard Webhooks signature that Sent v2 sends in the `webhook-id`, `webhook-timestamp`,
 and `webhook-signature` headers. `secret` is the `whsec_` signing secret. The signature header
 can hold several space-separated `v1,` signatures, as it does for a day after a secret rotation.
 A timestamp more than `max_skew` seconds from `now_unix` fails. `body` is left unchanged.
 """
-function verify_webhook(body::Vector{UInt8}, id::AbstractString, timestamp::AbstractString,
+function verify_webhook(body::AbstractVector{UInt8}, id::AbstractString, timestamp::AbstractString,
                         signature::AbstractString, secret::AbstractString;
-                        now_unix::Integer = round(Int, time()),
+                        now_unix::Integer = round(Int64, time()),
                         max_skew::Integer = WEBHOOK_MAX_SKEW_SECONDS)::Bool
-    (isempty(id) || isempty(timestamp) || isempty(signature) || isempty(secret)) && return false
-    sent_at = tryparse(Int, timestamp)
+    max_skew >= 0 && typemin(Int64) <= now_unix <= typemax(Int64) || return false
+    (isempty(id) || isempty(timestamp) || isempty(signature)) && return false
+    sent_at = tryparse(Int64, timestamp)
     sent_at === nothing && return false
-    # In Int128 the difference can't wrap when `now_unix` is unsigned, such as
-    # `div(time_ns(), 10^9)`, or the timestamp is near typemin(Int).
-    abs(Int128(now_unix) - sent_at) <= max_skew || return false
-    key = try
-        base64decode(chopprefix(secret, "whsec_"))
-    catch
-        return false
+    abs(Int128(now_unix) - Int128(sent_at)) <= max_skew || return false
+    key = _base64_decode(chopprefix(strip(secret), "whsec_"))
+    (key === nothing || isempty(key)) && return false
+    signed = Vector{UInt8}(codeunits(string(id, '.', timestamp, '.')))
+    append!(signed, body)
+    expected = hmac_sha256(key, signed)
+    matched = false
+    for token in eachsplit(signature, ' '; keepempty = false)
+        # A padded 32-byte signature is 44 characters, plus the version.
+        ncodeunits(token) == 47 && startswith(token, "v1,") || continue
+        supplied = _base64_decode(chopprefix(token, "v1,"))
+        supplied === nothing && continue
+        matched |= _equal_bytes(supplied, expected)
     end
-    isempty(key) && return false
-    signed = [codeunits(string(id, '.', timestamp, '.')); body]
-    expected = codeunits("v1," * base64encode(hmac_sha256(key, signed)))
-    return any(token -> _equal_bytes(codeunits(token), expected), split(signature, ' '))
+    return matched
+end
+
+function verify_webhook(req::HTTP.Request, secret::AbstractString;
+                        now_unix::Integer = round(Int64, time()),
+                        max_skew::Integer = WEBHOOK_MAX_SKEW_SECONDS)::Bool
+    body = req.body
+    body isa HTTP.BytesBody || return false
+    return verify_webhook(Vector{UInt8}(body), HTTP.header(req, "webhook-id", ""),
+        HTTP.header(req, "webhook-timestamp", ""), HTTP.header(req, "webhook-signature", ""),
+        secret; now_unix, max_skew)
 end
 
 "Parse a webhook body that `verify_webhook` accepted. `body` is left unchanged."
-parse_webhook(body::Vector{UInt8}) = _parse(body)
+parse_webhook(body::AbstractVector{UInt8}) = _parse(body)
+parse_webhook(body::HTTP.BytesBody) = JSON.parse(String(Vector{UInt8}(body)), Dict{String,Any})
+parse_webhook(req::HTTP.Request) = parse_webhook(req.body)
 
 end # module SentDM

@@ -1,4 +1,4 @@
-using HTTP, SentDM, Sockets, Test
+using Base64, HTTP, SentDM, Sockets, Test
 
 @testset "Sent webhook signatures" begin
     # Known-answer vector. Python's hmac module and `openssl dgst -hmac` both produce this signature.
@@ -17,6 +17,20 @@ using HTTP, SentDM, Sockets, Test
     @test verify(body, id, timestamp, signature, secret; now_unix = 1730000000 + 300)
     @test !verify(body, id, timestamp, signature, secret; now_unix = 1730000000 + 301)
     @test !verify(body, id, timestamp, wrong, secret)
+    @test !verify(body, id, timestamp, signature, secret; now_unix = typemax(UInt128))
+    @test !verify(body, id, timestamp, signature, "whsec_")
+    @test verify(view(body, :), id, timestamp, signature, rstrip(secret, '='))
+    @test verify(body, id, timestamp, "v1,invalid $signature $wrong", secret)
+    @test !verify(body, id, timestamp, chop(signature), secret)
+    for n in 1:65
+        bytes = collect(UInt8(1):UInt8(n))
+        encoded = base64encode(bytes)
+        @test SentDM._base64_decode(encoded) == bytes
+        @test SentDM._base64_decode(rstrip(encoded, '=')) == bytes
+    end
+    for malformed in ("a", "=AAA", "AA=A", "AA===", "aa==", "é", "AAA!")
+        @test SentDM._base64_decode(malformed) === nothing
+    end
     @test verify(body, id, timestamp, "$wrong $signature", secret)
     @test !verify(Vector{UInt8}(replace(text, "true" => "True")), id, timestamp, signature, secret)
     @test !verify(body, "", timestamp, signature, secret)
@@ -26,16 +40,39 @@ using HTTP, SentDM, Sockets, Test
 
     # The skew check must not wrap: an unsigned clock with Sent's clock 10 s ahead, and a
     # timestamp whose distance from now_unix overflows Int.
-    key = SentDM.base64decode(chopprefix(secret, "whsec_"))
+    key = Base64.base64decode(chopprefix(secret, "whsec_"))
     signed_with_key(ts) =
-        "v1," * SentDM.base64encode(SentDM.hmac_sha256(key, [codeunits("$id.$ts."); body]))
+        "v1," * Base64.base64encode(SentDM.hmac_sha256(key, [codeunits("$id.$ts."); body]))
     @test verify(body, id, "1730000010", signed_with_key("1730000010"), secret;
         now_unix = UInt64(1730000000))
     ancient = string(1730000000 + typemin(Int))
     @test !verify(body, id, ancient, signed_with_key(ancient), secret)
+    @test !SentDM.verify_webhook(body, id, timestamp, signature, secret; now_unix = 1730000000, max_skew = -1)
+    @test verify(body, id, timestamp, "v2,ignored $signature", secret)
+    req = HTTP.Request("POST", "/webhooks/sent",
+        ["webhook-id" => id, "webhook-timestamp" => timestamp, "webhook-signature" => signature], copy(body))
+    @test SentDM.verify_webhook(req, secret; now_unix = 1730000000)
+    @test SentDM.parse_webhook(req.body)["payload"]["opt_out"] === true
+    @test SentDM.parse_webhook(req)["event"] == "contact.opt_out"
+    @test Vector{UInt8}(req.body) == body
+    @test !SentDM.verify_webhook(HTTP.Request("POST", "/"), secret; now_unix = 1730000000)
 
     @test SentDM.parse_webhook(body)["payload"]["opt_out"] === true
     @test body == Vector{UInt8}(text)
+end
+
+@testset "Sent retryability and key validation" begin
+    @test SentDM.is_retryable(SentDM.ApiError(408, "", "timeout", nothing))
+    @test SentDM.is_retryable(SentDM.ApiError(425, "", "too early", nothing))
+    @test SentDM.is_retryable(SentDM.ApiError(429, "RATE_LIMIT", "slow down", nothing))
+    @test SentDM.is_retryable(SentDM.ApiError(500, "", "oops", nothing))
+    @test SentDM.is_retryable(SentDM.ApiError(503, "", "unavailable", nothing))
+    @test SentDM.is_retryable(SentDM.ApiError(409, "CONFLICT_001", "in flight", nothing))
+    @test !SentDM.is_retryable(SentDM.ApiError(409, "CONFLICT_006", "already submitted", nothing))
+    @test !SentDM.is_retryable(SentDM.ApiError(600, "", "unknown", nothing))
+    @test !SentDM.is_retryable(SentDM.ApiError(400, "VALIDATION_002", "bad phone", nothing))
+    @test !SentDM.is_retryable(SentDM.ApiError(401, "", "unauthorized", nothing))
+    @test_throws ArgumentError SentDM.with_sentdm(() -> nothing, "bad\r\nkey")
 end
 
 @testset "Sent API requests" begin
@@ -92,6 +129,7 @@ end
 
             seen[] = nothing
             @test_throws ArgumentError SentDM.send_message(; to, idempotency_key = "not valid", text = "Hi")
+            @test_throws ArgumentError SentDM.send_message(; to, idempotency_key = "invalid\n", text = "Hi")
             @test_throws ArgumentError SentDM.send_message(; to, idempotency_key = "k4",
                 text = "Hi", template_id = "7ba7b820-9dad-11d1-80b4-00c04fd430c8")
             @test_throws ArgumentError SentDM.send_message(; to, idempotency_key = "k5")
@@ -137,6 +175,14 @@ end
             @test SentDM.create_template((; name = "Club notification"))["status"] == "PENDING"
             @test seen[] == request("POST", "/v3/templates";
                 body = """{"name":"Club notification"}""")
+
+            reply[] = ok("""{"id":"$template_id","status":"APPROVED"}""")
+            @test SentDM.get_template(template_id)["status"] == "APPROVED"
+            @test seen[] == request("GET", "/v3/templates/$template_id")
+
+            reply[] = ok("""{"country":"US","channel_type":"TEN_DLC","status":"ACTIVE"}""")
+            @test SentDM.get_sms_channel("US", "TEN_DLC")["status"] == "ACTIVE"
+            @test seen[] == request("GET", "/v3/channels/sms/US/TEN_DLC")
         end
     finally
         HTTP.forceclose(server)

@@ -3,12 +3,12 @@
 [![CI](https://github.com/JuliaServices/SentDM.jl/actions/workflows/ci.yml/badge.svg)](https://github.com/JuliaServices/SentDM.jl/actions/workflows/ci.yml)
 
 Send text messages from Julia through [Sent](https://sent.dm)'s API, and check the
-signatures on Sent's webhooks. The package compiles with `juliac --trim=safe`, except
-`verify_webhook`: the Base64 standard library it uses stores its stream as an abstract
-`IO`, which the trim verifier rejects.
+signatures on Sent's webhooks. The entire package — including `verify_webhook` —
+compiles with `juliac --trim=safe`.
 
 It covers sending an SMS from a template or as free text, reading a message's
-status, finding a contact and setting its opt-out flag, and listing, creating, and
+status, finding a contact and setting its opt-out flag, checking SMS channel
+status (`get_sms_channel`), and listing, reading (`get_template`), creating, and
 updating templates. [docs/api.md](docs/api.md) lists every request it makes.
 
 ## Install
@@ -44,20 +44,15 @@ A successful send means Sent queued the text. It can still end `BLOCKED` or
 
 ## Verify a webhook
 
-Check the signature on the raw body before reading it. The secret is the `whsec_`
+Check the signature on the buffered, unmodified body of a version 2 webhook. The secret is the `whsec_`
 signing secret Sent shows when the webhook is created.
 
 ```julia
 using HTTP, SentDM
 
 function handle_sent_webhook(req::HTTP.Request)
-    body = Vector{UInt8}(req.body)
-    SentDM.verify_webhook(body,
-        HTTP.header(req, "webhook-id"),
-        HTTP.header(req, "webhook-timestamp"),
-        HTTP.header(req, "webhook-signature"),
-        ENV["SENT_WEBHOOK_SECRET"]) || return HTTP.Response(401)
-    event = SentDM.parse_webhook(body)        # Dict with "field", "event", "payload", ...
+    SentDM.verify_webhook(req, ENV["SENT_WEBHOOK_SECRET"]) || return HTTP.Response(401)
+    event = SentDM.parse_webhook(req)
     return HTTP.Response(200)
 end
 ```
@@ -69,6 +64,8 @@ accepts any of the signatures Sent sends for a day after a secret rotation.
 
 - `SentDM.ApiError`: Sent refused the request. It carries the HTTP `status`, Sent's
   error `code` (such as `"VALIDATION_002"`), its `message`, and the `request_id`.
+  `SentDM.is_retryable(e)` reports whether a refusal is transient (HTTP 408, 425,
+  429, 5xx, or 409 `CONFLICT_001`).
 - HTTP.jl's connection and timeout errors: Sent could not be reached (10 s to
   connect, 30 s without a byte of the answer).
 
